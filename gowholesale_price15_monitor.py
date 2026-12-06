@@ -27,6 +27,7 @@ import time
 import random
 import signal
 import logging
+import json
 import hashlib
 import traceback
 from collections import OrderedDict
@@ -130,7 +131,7 @@ PAYLOAD = {
             }
         }
     },
-    "_source": ["name", "sku", "url_key", "stock", "created_at", "price", "msrp"],
+    "_source": ["name", "sku", "stock", "created_at", "price", "msrp", "path", "offers"],
 }
 
 
@@ -196,6 +197,69 @@ def country_amount(source: dict, field: str) -> float | None:
     return min(candidates) if candidates else None
 
 
+COUNTRY_LABELS = {"US": "🇺🇸 USA", "CA": "🇨🇦 Canada"}
+
+
+def parse_jsonish(value):
+    """Some fields arrive as JSON text, others as real lists/dicts."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def item_locations(source: dict) -> list[dict]:
+    """Where the item ships from, from each seller offer: country code, city, state."""
+    offers = parse_jsonish(source.get("offers"))
+    if not isinstance(offers, list):
+        return []
+    seen, out = set(), []
+    for offer in offers:
+        if not isinstance(offer, dict):
+            continue
+        fa = offer.get("facility_address")
+        if not isinstance(fa, dict):
+            continue
+        country = fa.get("country") if isinstance(fa.get("country"), dict) else {}
+        state = fa.get("state") if isinstance(fa.get("state"), dict) else {}
+        code = str(country.get("code") or "").strip().upper()
+        city = str(fa.get("city") or "").strip()
+        st = str(state.get("code") or "").strip()
+        key = (code, city, st)
+        if code and key not in seen:
+            seen.add(key)
+            out.append({"country": code, "city": city, "state": st})
+    return out
+
+
+def country_text(locations: list[dict], price_obj) -> str:
+    """'🇨🇦 Canada', '🇺🇸 USA', or both. Falls back to the price's countries."""
+    codes = []
+    for loc in locations:
+        if loc["country"] not in codes:
+            codes.append(loc["country"])
+    if not codes and isinstance(price_obj, dict):
+        # A Canadian listing carries both CA and US prices, so CA wins here
+        codes = ["CA"] if "CA" in price_obj else [c for c in price_obj if c]
+    return " & ".join(COUNTRY_LABELS.get(c, c) for c in codes) or "Unknown"
+
+
+def item_url(source: dict) -> str:
+    path = source.get("path")
+    if isinstance(path, dict):
+        for k in ("US", "CA"):
+            if isinstance(path.get(k), str) and path[k].startswith("http"):
+                return path[k]
+        for v in path.values():
+            if isinstance(v, str) and v.startswith("http"):
+                return v
+    if isinstance(path, str) and path.startswith("http"):
+        return path
+    return NEW_LISTINGS
+
+
 def lowest_ask(source: dict) -> float | None:
     return country_amount(source, "price")
 
@@ -235,15 +299,22 @@ def pushover(title: str, message: str, url: str | None = None,
 
 def send_notification(item: dict, back: bool = False) -> bool:
     price, msrp, qty = item["price"], item["msrp"], item["qty"]
-    msg = f"{item['name']}\nLowest ask: ${price:.2f}"
+    msg = f"{item['name']}\nLowest ask: ${price:.2f} USD"
+    if item.get("cad_price") and "CA" in item.get("country_codes", []):
+        msg += f" (CA${item['cad_price']:.2f})"
+    msg += f"\nLocation: {item['country']}"
+    places = [", ".join(x for x in (l["city"], l["state"]) if x) for l in item.get("locations", [])]
+    places = [p for p in places if p]
+    if places:
+        msg += f" — {'; '.join(places[:3])}"
     if msrp:
         msg += f"\nMSRP: ${msrp:,.2f} ({price / msrp * 100:.0f}% of MSRP)"
     if qty not in (None, ""):
         msg += f"\nQty: {qty}"
     if back:
-        title = f"🔁 Back in stock at ${price:.2f} on GoWholesale!"
+        title = f"🔁 Back in stock at ${price:.2f} · {item['country']}"
     else:
-        title = f"💲 ${price:.2f} Lowest Ask on GoWholesale!"
+        title = f"💲 ${price:.2f} Lowest Ask · {item['country']}"
     ok = pushover(title, msg, item["url"])
     if ok:
         log.info(f"Pushover sent{' (back in stock)' if back else ''}: {item['name']} @ ${price:.2f}")
@@ -282,12 +353,20 @@ def fetch_listings() -> list[dict] | None:
         sku = str(hit.get("_id") or source.get("sku") or "").strip()
         if not sku:
             continue
-        url_key = str(source.get("url_key") or "").strip()
         stock = source.get("stock")
+        try:
+            locations = item_locations(source)
+        except Exception:
+            locations = []
+        price_obj = source.get("price")
         listings.append({
             "sku": sku,
             "name": str(source.get("name") or "(no name)").strip(),
-            "url": f"https://gowholesale.com/p/{url_key}" if url_key else NEW_LISTINGS,
+            "url": item_url(source),
+            "locations": locations,
+            "country": country_text(locations, price_obj),
+            "country_codes": [l["country"] for l in locations] or (["CA"] if isinstance(price_obj, dict) and "CA" in price_obj else []),
+            "cad_price": to_money(price_obj.get("CA")) if isinstance(price_obj, dict) else None,
             "qty": stock.get("qty", "") if isinstance(stock, dict) else "",
             "price": lowest_ask(source),
             "msrp": country_amount(source, "msrp"),
@@ -317,7 +396,7 @@ def check_once() -> None:
 
     if LOG_PRICES:
         for item in listings:
-            log.info(f"PRICE {item['price']} | raw={item['raw_price']} | {item['name'][:60]}")
+            log.info(f"PRICE {item['price']} | {item['country']} | raw={item['raw_price']} | {item['name'][:60]}")
 
     if not listings:
         log.info("Got 0 listings this round")
@@ -359,7 +438,7 @@ def check_once() -> None:
         return
 
     if len(to_send) > MAX_ALERTS_PER_CHECK:
-        lines = [f"${i['price']:.2f} | {'(back) ' if b else ''}{i['name'][:60]}" for _, i, b in to_send[:10]]
+        lines = [f"${i['price']:.2f} | {i['country']} | {'(back) ' if b else ''}{i['name'][:50]}" for _, i, b in to_send[:10]]
         if pushover(f"💲 {len(to_send)} price matches on GoWholesale", "\n".join(lines), NEW_LISTINGS):
             for key, _, _ in to_send:
                 track(key)
