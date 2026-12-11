@@ -117,22 +117,56 @@ API_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
 }
 
-PAYLOAD = {
+# GoWholesale's "Newest Listings" page groups every condition of an item
+# (Brand New, Certified Refurbished, ...) into one card and shows the card's
+# lowest in-stock price ("FROM $14"). The bot does the same in two quick steps:
+#   1) the newest in-stock listings,
+#   2) every in-stock condition of those same items,
+# then prices each card at its cheapest condition.
+IN_STOCK_FILTER = {
+    "must": [
+        {"nested": {"path": "offers", "query": {"bool": {"must": [
+            {"terms": {"offers.facility_address.country.code": ["US", "CA"]}},
+            {"range": {"offers.stock.qty": {"gte": 1}}},
+        ]}}}},
+        {"range": {"stock.qty": {"gte": 1}}},
+    ],
+    "must_not": [{"exists": {"field": "master_product_sku"}}],
+}
+LISTING_FIELDS = ["name", "sku", "stock", "created_at", "price", "msrp", "path",
+                  "offers", "condition", "family"]
+
+PAYLOAD = {  # step 1: newest listings
     "from": 0,
     "size": 48,
     "sort": [{"created_at": {"order": "desc"}}],
-    "query": {
-        "bool": {
-            "filter": {
-                "bool": {
-                    "must": [{"range": {"stock.qty": {"gte": 1}}}],
-                    "must_not": [{"exists": {"field": "master_product_sku"}}]
-                }
-            }
-        }
-    },
-    "_source": ["name", "sku", "stock", "created_at", "price", "msrp", "path", "offers"],
+    "query": {"bool": {"filter": {"bool": IN_STOCK_FILTER}}},
+    "_source": LISTING_FIELDS,
 }
+
+
+def siblings_payload(family_names: list[str]) -> dict:  # step 2
+    return {
+        "size": 500,
+        "query": {"bool": {"filter": {"bool": {
+            "must": IN_STOCK_FILTER["must"] + [{"terms": {"family.name": family_names}}],
+            "must_not": IN_STOCK_FILTER["must_not"],
+        }}}},
+        "_source": LISTING_FIELDS,
+    }
+
+
+CONDITION_LABELS = {
+    "New": "Brand New",
+    "Refurbished": "Certified Refurbished",
+    "NewDamagedBox": "New Damaged Box",
+    "Used": "Used",
+}
+
+
+def condition_label(raw) -> str:
+    raw = str(raw or "").strip()
+    return CONDITION_LABELS.get(raw, raw)
 
 
 # ── HTTP session with automatic retries ───────────────────────────────────────
@@ -302,6 +336,8 @@ def send_notification(item: dict, back: bool = False) -> bool:
     msg = f"{item['name']}\nLowest ask: ${price:.2f} USD"
     if item.get("cad_price") and "CA" in item.get("country_codes", []):
         msg += f" (CA${item['cad_price']:.2f})"
+    if item.get("condition"):
+        msg += f"\nCondition: {item['condition']}"
     msg += f"\nLocation: {item['country']}"
     places = [", ".join(x for x in (l["city"], l["state"]) if x) for l in item.get("locations", [])]
     places = [p for p in places if p]
@@ -311,6 +347,8 @@ def send_notification(item: dict, back: bool = False) -> bool:
         msg += f"\nMSRP: ${msrp:,.2f} ({price / msrp * 100:.0f}% of MSRP)"
     if qty not in (None, ""):
         msg += f"\nQty: {qty}"
+    if item.get("other_options"):
+        msg += f"\nOther options: {', '.join(item['other_options'][:3])}"
     if back:
         title = f"🔁 Back in stock at ${price:.2f} · {item['country']}"
     else:
@@ -322,10 +360,10 @@ def send_notification(item: dict, back: bool = False) -> bool:
 
 
 # ── GoWholesale fetch ─────────────────────────────────────────────────────────
-def fetch_listings() -> list[dict] | None:
-    """Returns the listings, or None if this check failed."""
+def api_search(payload: dict) -> list[dict] | None:
+    """One search against GoWholesale. Returns the product sources, or None on failure."""
     try:
-        resp = session.post(API_URL, headers=API_HEADERS, json=PAYLOAD, timeout=(10, 20))
+        resp = session.post(API_URL, headers=API_HEADERS, json=payload, timeout=(10, 20))
     except requests.RequestException as e:
         log.warning(f"Network error: {e}")
         return None
@@ -337,40 +375,90 @@ def fetch_listings() -> list[dict] | None:
     except ValueError:
         log.warning("GoWholesale returned something that isn't JSON (site down or blocking?)")
         return None
-
     hits = (data.get("hits") or {}).get("hits") if isinstance(data, dict) else None
     if not isinstance(hits, list):
         log.warning("GoWholesale response wasn't in the expected format")
         return None
+    out = []
+    for hit in hits:
+        if not isinstance(hit, dict) or not isinstance(hit.get("_source"), dict):
+            continue
+        src = dict(hit["_source"])
+        src.setdefault("sku", hit.get("_id"))
+        out.append(src)
+    return out
+
+
+def family_name(source: dict) -> str:
+    fam = parse_jsonish(source.get("family"))
+    name = fam.get("name") if isinstance(fam, dict) else None
+    return str(name or source.get("name") or "").strip()
+
+
+def fetch_listings() -> list[dict] | None:
+    """Returns one entry per card on the new-listings page, or None if this check failed."""
+    newest = api_search(PAYLOAD)
+    if newest is None:
+        return None
+
+    # Cards in newest-first order
+    order: list[str] = []
+    members: dict[str, dict[str, dict]] = {}
+    for src in newest:
+        fam = family_name(src)
+        sku = str(src.get("sku") or "").strip()
+        if not fam or not sku:
+            continue
+        if fam not in members:
+            order.append(fam)
+            members[fam] = {}
+        members[fam][sku] = src
+
+    # Other conditions of the same items (e.g. the $14 refurbished behind a new $17 listing).
+    # If this lookup fails, carry on with what step 1 returned.
+    if order:
+        siblings = api_search(siblings_payload(order))
+        if siblings is None:
+            log.warning("Couldn't load other conditions this round; using newest listings only")
+        else:
+            for src in siblings:
+                fam = family_name(src)
+                sku = str(src.get("sku") or "").strip()
+                if fam in members and sku:
+                    members[fam].setdefault(sku, src)
 
     listings = []
-    for hit in hits:
-        if not isinstance(hit, dict):
+    for fam in order:
+        options = []
+        for src in members[fam].values():
+            p = lowest_ask(src)
+            if p is not None:
+                options.append((p, src))
+        if not options:
             continue
-        source = hit.get("_source")
-        if not isinstance(source, dict):
-            continue
-        sku = str(hit.get("_id") or source.get("sku") or "").strip()
-        if not sku:
-            continue
-        stock = source.get("stock")
+        options.sort(key=lambda x: x[0])
+        card_price, cheapest = options[0]
+        stock = cheapest.get("stock")
         try:
-            locations = item_locations(source)
+            locations = item_locations(cheapest)
         except Exception:
             locations = []
-        price_obj = source.get("price")
+        price_obj = cheapest.get("price")
+        others = [f"{condition_label(src.get('condition'))} ${p:,.2f}" for p, src in options[1:]]
         listings.append({
-            "sku": sku,
-            "name": str(source.get("name") or "(no name)").strip(),
-            "url": item_url(source),
+            "sku": str(cheapest.get("sku")),
+            "name": fam,
+            "url": item_url(cheapest),
+            "condition": condition_label(cheapest.get("condition")),
+            "other_options": others,
             "locations": locations,
             "country": country_text(locations, price_obj),
             "country_codes": [l["country"] for l in locations] or (["CA"] if isinstance(price_obj, dict) and "CA" in price_obj else []),
             "cad_price": to_money(price_obj.get("CA")) if isinstance(price_obj, dict) else None,
             "qty": stock.get("qty", "") if isinstance(stock, dict) else "",
-            "price": lowest_ask(source),
-            "msrp": country_amount(source, "msrp"),
-            "raw_price": source.get("price"),
+            "price": card_price,
+            "msrp": country_amount(cheapest, "msrp"),
+            "raw_price": price_obj,
         })
     return listings
 
