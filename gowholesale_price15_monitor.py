@@ -30,7 +30,7 @@ import logging
 import json
 import hashlib
 import traceback
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -102,7 +102,7 @@ BACK_IN_STOCK_GAP  = env_int("BACK_IN_STOCK_MINUTES", 60, 1) * 60
 MAX_REMEMBERED       = 5000  # cap on remembered alerts so memory never grows forever
 MAX_ALERTS_PER_CHECK = 5     # more than this at once = send one summary instead
 MAX_SEND_ATTEMPTS    = 3     # give up on one alert after this many failed sends
-FAIL_ALERT_AFTER     = 30    # warn you after this many failed checks in a row
+HEALTH_WINDOW        = 300   # seconds: warn you after this long with no good check, or if half the checks in it fail
 MAX_BACKOFF          = 300   # longest wait (seconds) while GoWholesale is failing
 
 API_URL      = "https://gowholesale.com/api/catalog/product"
@@ -198,6 +198,9 @@ send_attempts: dict[str, int] = {}
 first_run = True
 fail_streak = 0
 running = True
+recent_checks: deque = deque()     # (time, failed) for the last HEALTH_WINDOW seconds
+last_good = time.time()
+failing_since = None
 
 
 def product_key(name: str, price: float) -> str:
@@ -463,6 +466,30 @@ def fetch_listings() -> list[dict] | None:
     return listings
 
 
+# ── Health alert ──────────────────────────────────────────────────────────────
+def note_health(error: str | None) -> None:
+    """One Pushover alert when checks keep failing, one more when they recover."""
+    global last_good, failing_since
+    now = time.time()
+    recent_checks.append((now, bool(error)))
+    while now - recent_checks[0][0] > HEALTH_WINDOW:
+        recent_checks.popleft()
+    total, failed = len(recent_checks), sum(f for _, f in recent_checks)
+    if not error:
+        last_good = now
+    if failing_since is None and error:
+        if now - last_good >= HEALTH_WINDOW or (total >= 10 and failed * 2 >= total):
+            failing_since = now
+            pushover("⚠️ $15 bot is failing",
+                     f"{failed} of the last {total} checks failed in 5 minutes.\nReason: {error}",
+                     priority=0, sound="falling")
+    elif failing_since is not None and not error and failed * 10 < total:
+        mins = round((now - failing_since) / 60)
+        failing_since = None
+        pushover("✅ $15 bot is working again", f"It was failing for about {mins} minutes.",
+                 priority=0, sound="magic")
+
+
 # ── One check ─────────────────────────────────────────────────────────────────
 def check_once() -> None:
     global first_run, fail_streak
@@ -471,16 +498,11 @@ def check_once() -> None:
 
     if listings is None:
         fail_streak += 1
-        if fail_streak == FAIL_ALERT_AFTER:
-            pushover("⚠️ Price bot can't reach GoWholesale",
-                     f"{fail_streak} failed checks in a row. Check the Render logs.",
-                     priority=0, sound="falling")
+        note_health("GoWholesale isn't answering properly (blocked, slowed down or offline)")
         return
 
-    if fail_streak >= FAIL_ALERT_AFTER:
-        pushover("✅ Price bot is back", "GoWholesale is responding again.",
-                 priority=0, sound="magic")
     fail_streak = 0
+    note_health(None)
 
     if LOG_PRICES:
         for item in listings:
@@ -567,8 +589,9 @@ def main() -> None:
     while running:
         try:
             check_once()
-        except Exception:
+        except Exception as e:
             log.error("Unexpected error (bot keeps running):\n" + traceback.format_exc())
+            note_health(f"Bot error: {type(e).__name__}: {e}")
 
         if fail_streak:
             wait = min(CHECK_INTERVAL * (2 ** min(fail_streak, 6)), MAX_BACKOFF)
